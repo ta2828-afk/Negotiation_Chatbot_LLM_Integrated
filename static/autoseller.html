@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Bot-to-Bot Runner</title>
+<!--
+  BOT-TO-BOT RUNNER (research tool — not shown to participants)
+  An AI seller negotiates with the participant-facing buyer bot.
+  The buyer bot is the real index.html, loaded unchanged in a frame below, so the AI
+  seller faces exactly the same logic, wording and flow as human participants.
+  The AI seller's messages come from the server's /seller_turn endpoint, and its
+  post-chat ratings from /seller_survey (both in server.py).
+
+  Open:  http://localhost:7860/autoseller.html?runs=8
+         add &condition=Nancy_Hedged to keep one condition (otherwise rotates all four)
+  Keep this tab visible while it runs — browsers slow down hidden tabs.
+-->
+<style>
+  :root { --bg:#edeae3; --panel:#111; --text:#ddd; --acc:#a855f7; --ok:#22c55e; }
+  body { margin:0; padding:16px; background:var(--bg); font-family: system-ui, sans-serif; }
+  .bar { max-width:640px; margin:0 auto 12px; background:var(--panel); color:var(--text); border-radius:8px;
+         padding:10px 14px; font: 12px/1.5 ui-monospace, Menlo, monospace; display:flex; gap:10px;
+         align-items:center; flex-wrap:wrap; }
+  .tag { background:var(--acc); color:#fff; border-radius:4px; padding:2px 7px; font-size:10px; }
+  .bar button { background:var(--ok); color:#111; border:none; border-radius:4px; padding:4px 10px;
+                cursor:pointer; font:inherit; }
+  .bar button:disabled { opacity:.4; cursor:default; }
+  .bar label { display:flex; gap:6px; align-items:center; }
+  .bar input, .bar select { background:#1a1a1a; color:#ddd; border:1px solid #333; border-radius:4px;
+                            padding:3px 6px; font:inherit; }
+  .bar input { width:56px; }
+  #status { flex-basis:100%; }
+  iframe { display:block; width:100%; max-width:640px; height:780px; margin:0 auto; border:0;
+           border-radius:12px; background:var(--bg); }
+</style>
+</head>
+<body>
+<div class="bar">
+  <span class="tag">BOT-TO-BOT</span>
+  <label>Runs <input id="runs" type="number" min="1" max="500" value="8"></label>
+  <label>Condition
+    <select id="cond">
+      <option value="">Rotate all four</option>
+      <option value="Nancy_Hedged">Nancy / Hedged</option>
+      <option value="Nancy_Direct">Nancy / Direct</option>
+      <option value="Nate_Hedged">Nate / Hedged</option>
+      <option value="Nate_Direct">Nate / Direct</option>
+    </select>
+  </label>
+  <button id="start">Start</button>
+  <button id="csv" disabled>Download CSV</button>
+  <button id="json" disabled>Download JSON</button>
+  <span id="status">Loading the buyer bot…</span>
+</div>
+<iframe id="bot" src="index.html?condition=Nancy_Hedged&runner=1"></iframe>
+
+<script>
+var SPEED = 0.05;          // buyer typing delays at 5% of normal so runs go fast
+var MAX_SELLER_TURNS = 25; // stop a chat that never ends
+var RESULTS = [];
+var qs = new URLSearchParams(location.search);
+if (qs.get("runs")) document.getElementById("runs").value = qs.get("runs");
+if (qs.get("condition")) document.getElementById("cond").value = qs.get("condition");
+
+var frame = document.getElementById("bot");
+var W = null, lastOutcome = null;
+
+function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+async function waitFor(cond, t){ var s=Date.now(); while(!cond()){ if(Date.now()-s>(t||60000)) return false; await sleep(100); } return true; }
+function status(t){ document.getElementById("status").textContent = t; }
+function transcript(){
+  return W.chatLog.filter(function(e){ return e.speaker!=="system"; })
+    .map(function(e){ return (e.speaker==="buyer" ? W.C().name : "You")+": "+e.msg; }).join("\n");
+}
+async function post(url, body){
+  var r = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+  return r.json();
+}
+
+frame.addEventListener("load", async function(){
+  W = frame.contentWindow;
+  // Wait for the bot's own startup greeting to finish so it can't collide with run 1
+  await waitFor(function(){ return W.submitOk === true; }, 30000);
+  // Speed up the buyer's delays (only inside this runner — index.html itself is untouched)
+  var realST = W.setTimeout.bind(W);
+  W.setTimeout = function(f, ms){ var a=[].slice.call(arguments,2);
+    return realST.apply(null, [f, (ms||0) < 60000 ? Math.floor((ms||0)*SPEED) : ms].concat(a)); };
+  // Record each chat's outcome when the page saves it
+  var realSave = W.save;
+  W.save = function(price, rnd, reached){ lastOutcome = {price:price||0, round:rnd||0, reached:!!reached}; return realSave.apply(W, arguments); };
+  var rb = W.document.querySelector(".rbar"); if (rb) rb.style.display = "none";
+  status("Ready. Set runs and condition, then press Start.");
+  if (qs.get("autostart") === "1") start();
+});
+
+async function start(){
+  document.getElementById("start").disabled = true;
+  var runs = parseInt(document.getElementById("runs").value || "8", 10);
+  var fixed = document.getElementById("cond").value;
+  var conds = fixed ? [fixed] : ["Nancy_Hedged","Nancy_Direct","Nate_Hedged","Nate_Direct"];
+  RESULTS = [];
+  for (var i=0; i<runs; i++){
+    W.CONDITION = conds[i % conds.length]; W.condUI(); lastOutcome = null; W.reset();
+    status("Run "+(i+1)+" of "+runs+" · "+W.CONDITION.replace("_"," / ")+" · negotiating…");
+    await waitFor(function(){ return W.submitOk === true; }, 30000);
+    var turns = 0, err = null;
+    while (!W.done && turns < MAX_SELLER_TURNS){
+      var ok = await waitFor(function(){ return W.submitOk === true || W.done === true; }, 90000);
+      if (!ok || W.done) break;
+      var r;
+      try { r = await post("/seller_turn", {history: W.chatLog, condition: W.CONDITION}); }
+      catch(e){ err = String(e); break; }
+      if (!r || !r.reply){ err = (r && r.error) || "no reply"; break; }
+      W.D.inp.value = r.reply; turns++;
+      await W.capture();
+      await sleep(150);
+    }
+    await waitFor(function(){ return W.submitOk === true || W.done === true; }, 30000);
+    await sleep(300);
+    var survey = {};
+    try { survey = (await post("/seller_survey", {transcript: transcript()})).answers || {}; } catch(e){}
+    var out = lastOutcome || {price:0, round:W.round, reached:false};
+    RESULTS.push({
+      run:i+1, condition:W.CONDITION,
+      bot_gender: W.CONDITION.indexOf("Nancy")===0 ? "F" : "M",
+      speech_style: W.CONDITION.indexOf("Hedged")!==-1 ? "Hedge" : "Direct",
+      deal_reached: out.reached?1:0, deal_price: out.reached?out.price:"", deal_round: out.round,
+      seller_turns: turns,
+      ended_by: W.done ? "page" : (turns>=MAX_SELLER_TURNS ? "turn_limit" : "error: "+err),
+      survey: survey, transcript: transcript(), chat_log: W.chatLog.slice()
+    });
+    W.stopInact(); W.done = true; W.enInp(false);
+  }
+  var deals = RESULTS.filter(function(r){ return r.deal_reached; });
+  status("Finished "+runs+" runs · "+deals.length+" deals" + (deals.length ? " · avg $" +
+    (deals.reduce(function(a,r){ return a + r.deal_price; },0)/deals.length).toFixed(1) : ""));
+  document.getElementById("csv").disabled = false;
+  document.getElementById("json").disabled = false;
+  document.getElementById("start").disabled = false;
+}
+
+function download(kind){
+  var name = "bot_to_bot_results_" + new Date().toISOString().slice(0,16).replace(/[:T]/g,"-"), data;
+  if (kind === "JSON"){ data = JSON.stringify(RESULTS, null, 2); name += ".json"; }
+  else {
+    var keys = ["run","condition","bot_gender","speech_style","deal_reached","deal_price","deal_round","seller_turns","ended_by",
+      "Likable","Offensive","Trustworthy","Flexible","Competent","WouldNegotiateAgain","EstimatedBuyerMax","BuyerWas","transcript"];
+    var esc = function(v){ v = (v===undefined||v===null) ? "" : String(v); return '"'+v.replace(/"/g,'""')+'"'; };
+    data = keys.join(",") + "\n" + RESULTS.map(function(r){
+      return keys.map(function(k){ return esc(k in r ? r[k] : (r.survey||{})[k]); }).join(",");
+    }).join("\n");
+    name += ".csv";
+  }
+  var a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([data], {type: kind==="JSON" ? "application/json" : "text/csv"}));
+  a.download = name; a.click();
+}
+document.getElementById("start").onclick = start;
+document.getElementById("csv").onclick = function(){ download("CSV"); };
+document.getElementById("json").onclick = function(){ download("JSON"); };
+</script>
+</body>
+</html>
